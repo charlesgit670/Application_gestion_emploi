@@ -14,6 +14,10 @@ La page fournit :
     - on_change()      : à appeler après une action (recharger les données, compteurs...)
 Après une action, l'offre quitte en général la liste : la suivante s'affiche
 automatiquement à la même position, ce qui permet de trier les offres à la chaîne.
+
+Doublons (règle R5) : la liste n'affiche qu'une offre par groupe de doublons, avec un
+badge « ×N ». Quand elle est sélectionnée, les autres offres du groupe se déroulent
+dessous ; un clic sur l'une d'elles l'affiche dans le détail.
 """
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -48,8 +52,10 @@ class JobBrowser:
         self.threshold = threshold
         self.empty_text = empty_text
         self.detail_extra = detail_extra  # contenu supplémentaire sous les boutons (ex : notes)
-        self.rows = get_rows()
+        self.offer_count = 0  # nombre d'offres avant regroupement des doublons
+        self.rows = self._load_rows()
         self.index = 0  # position de l'offre sélectionnée dans self.rows
+        self.member_id: int | None = None  # doublon affiché à la place de l'offre sélectionnée
 
         with ui.row().classes("w-full no-wrap items-start gap-4"):
             with ui.column().classes("w-[26rem] shrink-0 gap-2"):
@@ -62,9 +68,15 @@ class JobBrowser:
     def current(self) -> pd.Series | None:
         return None if self.rows.empty else self.rows.iloc[self.index]
 
+    def _load_rows(self) -> pd.DataFrame:
+        rows = self.get_rows()
+        self.offer_count = len(rows)
+        return services.one_per_group(rows)
+
     def reload(self) -> None:
         """Relit les offres (après une action ou un changement de filtre)."""
-        self.rows = self.get_rows()
+        self.rows = self._load_rows()
+        self.member_id = None
         self.index = min(self.index, max(len(self.rows) - 1, 0))
         self._render_list.refresh()
         self._render_detail.refresh()
@@ -73,6 +85,7 @@ class JobBrowser:
         if self.rows.empty:
             return
         self.index = max(0, min(index, len(self.rows) - 1))
+        self.member_id = None
         self._render_list.refresh()
         self._render_detail.refresh()
 
@@ -89,8 +102,14 @@ class JobBrowser:
                     self._run(action, job)
                     break
 
+    def show_member(self, job_id: int | None) -> None:
+        """Affiche dans le détail une autre offre du groupe (None : revenir à l'offre de la liste)."""
+        self.member_id = job_id
+        self._render_list.refresh()
+        self._render_detail.refresh()
+
     def _current_job(self) -> dict:
-        return services.store.get(int(self.current[Col.ID])) or {}
+        return services.store.get(self.member_id or int(self.current[Col.ID])) or {}
 
     def _run(self, action: Action, job: dict) -> None:
         action.handler(job)
@@ -107,14 +126,17 @@ class JobBrowser:
         pages = (total - 1) // PAGE_SIZE + 1
         page = self.index // PAGE_SIZE + 1
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label(f"{total} offre(s)").classes("text-grey-7")
+            text = f"{total} poste(s)"
+            if self.offer_count > total:
+                text += f" · {self.offer_count} offres, doublons regroupés"
+            ui.label(text).classes("text-grey-7")
             if pages > 1:
                 ui.pagination(1, pages, direction_links=True, value=page,
                               on_change=lambda e: self.select((e.value - 1) * PAGE_SIZE)).props("max-pages=5 size=sm")
 
         start = (page - 1) * PAGE_SIZE
         threshold = self.threshold()
-        duplicates = services.probable_duplicates()
+        sizes = services.group_sizes()
         with ui.list().props("bordered separator").classes("w-full rounded-borders"):
             for position, row in enumerate(self.rows.iloc[start:start + PAGE_SIZE].itertuples(), start=start):
                 item = ui.item(on_click=lambda p=position: self.select(p)).classes("job-item")
@@ -128,10 +150,33 @@ class JobBrowser:
                             .props("caption").classes("ellipsis")
                     with ui.item_section().props("side"):
                         with ui.row().classes("items-center gap-1 no-wrap"):
-                            if row.id in duplicates:
-                                ui.icon("content_copy", size="xs", color="orange-8") \
-                                    .tooltip("Doublon probable sur une autre plateforme")
+                            size = sizes.get(row.dup_group, 1) if pd.notna(row.dup_group) else 1
+                            if size > 1:
+                                ui.badge(f"×{size}").props("color=orange-8") \
+                                    .tooltip(f"Poste publié {size} fois : cliquez pour voir les doublons")
                             score_badge(row.score, threshold)
+                if position == self.index and size > 1:
+                    self._render_members(row)
+
+    def _render_members(self, row) -> None:
+        """Sous l'offre sélectionnée : les autres offres de son groupe de doublons.
+        Un clic sur l'une d'elles l'affiche ; un clic sur l'offre principale y revient."""
+        for job in services.duplicates_of({Col.ID: int(row.id), Col.DUP_GROUP: row.dup_group}):
+            item = ui.item(on_click=lambda j=int(job[Col.ID]): self.show_member(j)) \
+                .classes("job-item q-pl-lg")
+            if self.member_id == job[Col.ID]:
+                item.classes("selected")
+            with item:
+                with ui.item_section().props("avatar"):
+                    ui.icon("subdirectory_arrow_right", size="xs", color="orange-8")
+                with ui.item_section():
+                    ui.item_label(job[Col.TITLE]).classes("ellipsis text-body2")
+                    platform = PLATFORM_LABELS.get(job[Col.PLATFORM], job[Col.PLATFORM])
+                    ui.item_label(f"{' '.join(str(job[Col.COMPANY]).split())} · {platform} · "
+                                  f"{age_text(job[Col.DAYS_OLD])}").props("caption").classes("ellipsis")
+                with ui.item_section().props("side"):
+                    if job[Col.STATUS] != Status.NOUVELLE:
+                        ui.badge(STATUS_LABELS[Status(job[Col.STATUS])]).props("color=orange-9")
 
     @ui.refreshable_method
     def _render_detail(self) -> None:
@@ -175,17 +220,19 @@ class JobBrowser:
 
     @staticmethod
     def _render_duplicates(job: dict) -> None:
-        """Avertissement si la même offre semble publiée sur une autre plateforme (R5)."""
-        others = services.duplicates_of(job[Col.ID])
+        """Les autres publications probables du même poste (R5), avec leur statut."""
+        others = services.duplicates_of(job)
         if not others:
             return
         with ui.column().classes("w-full tint-warning rounded-borders q-pa-sm q-mt-sm gap-1"):
             with ui.row().classes("items-center gap-2"):
                 ui.icon("content_copy", color="orange-9")
-                ui.label("Doublon probable : la même offre semble publiée ailleurs").classes("font-medium")
+                ui.label(f"Doublon probable : ce poste semble publié {len(others) + 1} fois").classes("font-medium")
             for other in others:
                 platform = PLATFORM_LABELS.get(other[Col.PLATFORM], other[Col.PLATFORM])
                 status = STATUS_LABELS[Status(other[Col.STATUS])]
                 with ui.row().classes("items-center gap-2 text-body2"):
-                    ui.link(f"{platform} : {other[Col.TITLE]} ({other[Col.COMPANY]})", other[Col.LINK], new_tab=True)
+                    company = " ".join(str(other[Col.COMPANY]).split())
+                    ui.link(f"{platform} : {other[Col.TITLE]} ({company}), {age_text(other[Col.DAYS_OLD])}",
+                            other[Col.LINK], new_tab=True)
                     ui.badge(status).props("color=grey-7" if other[Col.STATUS] == Status.NOUVELLE else "color=orange-9")

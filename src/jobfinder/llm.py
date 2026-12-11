@@ -32,6 +32,17 @@ OPENAI_MODEL = "gpt-4o-mini"
 MISTRAL_MODEL = "mistral-small-latest"
 TEMPERATURE = 0.1
 
+# Ollama (Local) : garde-fous contre les blocages.
+#   - OLLAMA_NUM_CTX : contexte réservé en VRAM. Les prompts font ~1 à 3k tokens ; 32k (valeur
+#     par défaut du serveur) gaspille la VRAM et, si un jeu ou une autre appli en occupe
+#     aussi, le pilote Windows déborde en RAM système : le GPU reste à 100 % mais le
+#     traitement tombe à ~2 tokens/s au lieu de ~4000 (évaluation « bloquée »).
+#   - OLLAMA_NUM_PREDICT : la réponse JSON fait < 150 tokens ; borne une génération qui boucle.
+#   - OLLAMA_TIMEOUT : une offre ne doit jamais bloquer le pipeline indéfiniment.
+OLLAMA_NUM_CTX = 8192
+OLLAMA_NUM_PREDICT = 512
+OLLAMA_TIMEOUT = httpx.Timeout(300, connect=10)
+
 # Format de sortie demandé au LLM (JSON schema), utilisé par Ollama et ChatGPT
 VERDICT_SCHEMA = {
     "type": "object",
@@ -144,7 +155,7 @@ class LlmScorer:
         """Client du fournisseur (import local : seul le SDK utilisé est chargé)."""
         if self.provider == "Local":
             from ollama import AsyncClient
-            return AsyncClient()
+            return AsyncClient(timeout=OLLAMA_TIMEOUT)
 
         api_key = get_api_key(self.provider)
         if not api_key:
@@ -175,7 +186,8 @@ class LlmScorer:
         if self.provider == "Local":
             response = await self._client.generate(
                 model=self.config.ollama_model, prompt=prompt, format=VERDICT_SCHEMA,
-                think=False, options={"temperature": TEMPERATURE},
+                think=False, options={"temperature": TEMPERATURE, "num_ctx": OLLAMA_NUM_CTX,
+                         "num_predict": OLLAMA_NUM_PREDICT},
             )
             return response.response
 

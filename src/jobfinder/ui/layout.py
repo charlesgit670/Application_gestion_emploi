@@ -5,6 +5,7 @@ Usage dans une page :
     ...contenu de la page...
     nav.refresh()                            # met à jour les compteurs après une action
 """
+import pandas as pd
 from nicegui import app, ui
 
 from jobfinder.config import load_config
@@ -87,7 +88,7 @@ def score_badge(score, threshold: int) -> None:
 
 def age_text(days) -> str:
     """« aujourd'hui », « il y a 3 j » ou « date inconnue »."""
-    if days is None or days != days:
+    if days is None or pd.isna(days):
         return "date inconnue"
     days = int(days)
     return "aujourd'hui" if days <= 0 else f"il y a {days} j"

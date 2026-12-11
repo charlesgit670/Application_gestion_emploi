@@ -62,6 +62,7 @@ class Col:
     APPLIED_ON = "applied_on"      # date de candidature (règle R7)
     NOTES = "notes"                # notes libres sur la candidature (règle R7)
     INTERVIEW_COUNT = "interview_count"  # nombre d'entretiens réalisés (conservé même après un refus)
+    DUP_GROUP = "dup_group"        # id de la 1re offre de son groupe de doublons (règle R5)
     # Colonne calculée au chargement (non stockée)
     DAYS_OLD = "days_old"
 

@@ -12,7 +12,6 @@ from datetime import date
 import pandas as pd
 
 from jobfinder.config import AppConfig, load_config
-from jobfinder.duplicates import find_probable_duplicates
 from jobfinder.models import ACTIVE_APPLICATION, Col, Status, new_relevant_offers, offers_rejected_by_ai
 from jobfinder.pipeline import PipelineProgress, PipelineReport, run_pipeline
 from jobfinder.storage import JobStore
@@ -110,25 +109,28 @@ def relevance_by_platform(df: pd.DataFrame, threshold: int) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Doublons probables entre plateformes (règle R5)
+# Doublons probables (règle R5) : groupes calculés au scraping (colonne dup_group)
 # ---------------------------------------------------------------------------
-_duplicates_cache: dict = {"key": None, "value": {}}
+def one_per_group(rows: pd.DataFrame) -> pd.DataFrame:
+    """Une seule offre par groupe de doublons : la première dans l'ordre de la liste."""
+    if rows.empty or Col.DUP_GROUP not in rows.columns:
+        return rows
+    group = rows[Col.DUP_GROUP].fillna(rows[Col.ID])  # offre pas encore classée : seule
+    return rows[~group.duplicated()]
 
 
-def probable_duplicates() -> dict[int, list[int]]:
-    """{id: [ids des doublons probables]}. Calcul (~1 s) refait seulement si de nouvelles
-    offres sont arrivées : un changement de statut ne modifie pas les doublons."""
-    with store._connect() as conn:
-        key = conn.execute(f"SELECT COUNT(*), MAX({Col.ID}) FROM jobs").fetchone()
-    if key != _duplicates_cache["key"]:
-        _duplicates_cache["value"] = find_probable_duplicates(load_jobs())
-        _duplicates_cache["key"] = key
-    return _duplicates_cache["value"]
+def group_sizes() -> dict[int, int]:
+    """{groupe: nombre d'offres} des groupes contenant des doublons."""
+    return store.group_sizes()
 
 
-def duplicates_of(job_id: int) -> list[dict]:
-    """Doublons probables d'une offre, avec leur plateforme et leur statut."""
-    return [job for other in probable_duplicates().get(int(job_id), []) if (job := store.get(other))]
+def duplicates_of(job: dict) -> list[dict]:
+    """Les autres offres du groupe de doublons d'une offre (sans description)."""
+    group = job.get(Col.DUP_GROUP)
+    if group is None or pd.isna(group):
+        return []
+    members = store.group_members(int(group))
+    return members[members[Col.ID] != job[Col.ID]].to_dict("records")
 
 
 def load_jobs() -> pd.DataFrame:

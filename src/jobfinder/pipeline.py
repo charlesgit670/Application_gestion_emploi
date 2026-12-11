@@ -6,6 +6,7 @@
     4. Pré-filtre par mots       -> offres enregistrées avec score 0 (règle R3)
     5. Enregistrement en base    -> les offres sont sauvées AVANT le LLM :
                                     un plantage du LLM ne fait plus rien perdre
+       puis regroupement des doublons probables (duplicates.py, règle R5)
     6. Évaluation LLM de toutes les offres nouvelles non évaluées, y compris
        celles qui avaient échoué lors d'un scraping précédent (règle R6).
        Chaque score est enregistré dès qu'il est reçu.
@@ -209,6 +210,7 @@ async def run_pipeline(config: AppConfig, store: JobStore, progress: PipelinePro
         report.new = len(new)
         new = apply_filters(new, config, report)
         report.inserted = store.insert(new)
+        await asyncio.to_thread(store.group_duplicates)  # règle R5 : regroupe les doublons
         progress.say(
             f"{len(scraped)} offre(s) récupérée(s), {report.new} nouvelle(s) : "
             f"{report.wrong_language} hors langue et {report.pre_filtered} pré-filtrée(s) (score 0), "

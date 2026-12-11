@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from jobfinder.duplicates import assign_groups
 from jobfinder.models import Col, Status
 from jobfinder.paths import BACKUP_DIR, DB_PATH
 
@@ -47,7 +48,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     {Col.STATUS_CHANGED_AT} TEXT,
     {Col.APPLIED_ON}        TEXT,
     {Col.NOTES}             TEXT,
-    {Col.INTERVIEW_COUNT}   INTEGER NOT NULL DEFAULT 0
+    {Col.INTERVIEW_COUNT}   INTEGER NOT NULL DEFAULT 0,
+    {Col.DUP_GROUP}         INTEGER             -- NULL = doublons pas encore recherchés
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs({Col.STATUS});
 """
@@ -56,6 +58,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs({Col.STATUS});
 # (ALTER TABLE) à une base existante au démarrage, sans perte de données.
 ADDED_COLUMNS = {
     Col.INTERVIEW_COUNT: "INTEGER NOT NULL DEFAULT 0",
+    Col.DUP_GROUP: "INTEGER",
 }
 
 # Colonnes qu'on peut fournir lors d'une insertion (id et scraped_at sont automatiques).
@@ -274,6 +277,39 @@ class JobStore:
                 f"UPDATE jobs SET {Col.SCORE} = ?, {Col.AI_COMMENT} = ? WHERE {Col.ID} = ?",
                 (score, comment, int(job_id)),
             )
+
+    def group_sizes(self) -> dict[int, int]:
+        """{groupe: nombre d'offres} pour les groupes d'au moins 2 offres (doublons)."""
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT {Col.DUP_GROUP}, COUNT(*) FROM jobs WHERE {Col.DUP_GROUP} IS NOT NULL "
+                                f"GROUP BY {Col.DUP_GROUP} HAVING COUNT(*) > 1").fetchall()
+        return dict(rows)
+
+    def group_members(self, group: int) -> pd.DataFrame:
+        """Offres d'un groupe de doublons (sans description), de la plus ancienne à la plus récente."""
+        with self._connect() as conn:
+            df = pd.read_sql(f"SELECT * FROM jobs WHERE {Col.DUP_GROUP} = ? ORDER BY {Col.PUBLISHED_ON}, {Col.ID}",
+                             conn, params=(int(group),))
+        return self._prepare(df.drop(columns=[Col.CONTENT]))
+
+    def group_duplicates(self) -> int:
+        """Range dans un groupe de doublons les offres qui n'en ont pas encore (règle R5).
+
+        Appelé après chaque scraping (quelques offres nouvelles : instantané) et au premier
+        démarrage après la mise à jour (toute la base : quelques secondes).
+        Retourne le nombre d'offres classées.
+        """
+        with self._connect() as conn:
+            if not conn.execute(f"SELECT 1 FROM jobs WHERE {Col.DUP_GROUP} IS NULL LIMIT 1").fetchone():
+                return 0
+            df = pd.read_sql(f"SELECT {Col.ID}, {Col.TITLE}, {Col.COMPANY}, {Col.CONTENT}, {Col.PUBLISHED_ON}, "
+                             f"{Col.SCRAPED_AT}, {Col.DUP_GROUP} FROM jobs", conn)
+        groups = assign_groups(df)
+        with self._connect() as conn:
+            conn.executemany(f"UPDATE jobs SET {Col.DUP_GROUP} = ? WHERE {Col.ID} = ?",
+                             [(group, job_id) for job_id, group in groups.items()])
+        logger.info("Doublons : %d offre(s) classée(s)", len(groups))
+        return len(groups)
 
     # --------------------------------------------------------------- utilitaires
     def backup(self) -> Path | None:
