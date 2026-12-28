@@ -101,6 +101,29 @@ def test_une_offre_en_erreur_n_arrete_pas_les_autres():
     assert seen == [(1, 3), (2, 3), (3, 3)]  # la progression avance quand même
 
 
+class FakeResponse:
+    """Réponse HTTP minimale, comme celle que renvoie requests en mode stream."""
+
+    def __init__(self, status=200, text="<html>ok</html>", headers=None, chunks=None):
+        self.status_code, self.text, self.headers = status, text, headers or {}
+        self._chunks = chunks if chunks is not None else [text.encode()]
+
+    def iter_content(self, chunk_size):
+        yield from self._chunks
+
+    def close(self):
+        pass
+
+    def raise_for_status(self):
+        pass
+
+
+def fake_get(*responses):
+    """Remplace session.get : renvoie les réponses données, dans l'ordre."""
+    remaining = iter(responses)
+    return lambda url, timeout, stream: next(remaining)
+
+
 def test_options_de_debogage(tmp_path, monkeypatch):
     """max_details limite les fiches lues ; debug_dir sauvegarde chaque page téléchargée."""
     scraper = FakeScraper(AppConfig())
@@ -108,15 +131,83 @@ def test_options_de_debogage(tmp_path, monkeypatch):
     jobs = [RawJob(str(i), "c", f"l{i}") for i in range(5)]
     assert len(scraper.fetch_details(jobs, lambda i, n: None, lambda job: "texte")) == 2
 
-    class FakeResponse:
-        status_code, text = 200, "<html>ok</html>"
-
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(scraper.session, "get", lambda url, timeout: FakeResponse())
+    monkeypatch.setattr(scraper.session, "get", fake_get(FakeResponse()))
     scraper.debug_dir = tmp_path
     scraper.fetch("https://site.fr/offres/detail/42")
     saved = list(tmp_path.iterdir())
     assert len(saved) == 1 and saved[0].name == "001_200_offres_detail_42.html"
     assert "https://site.fr/offres/detail/42" in saved[0].read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Supprime les attentes réelles et le hasard ; renvoie la liste des attentes demandées."""
+    import jobfinder.scrapers.base as base
+    sleeps = []
+    monkeypatch.setattr(base.time, "sleep", sleeps.append)
+    monkeypatch.setattr(base.random, "uniform", lambda a, b: 1.0)
+    return sleeps
+
+
+def test_http_429_attente_longue_et_ralentissement(monkeypatch, no_sleep):
+    """Un 429 déclenche une attente longue (Retry-After respecté) et ralentit les requêtes suivantes."""
+    from jobfinder.scrapers.base import TemporaryHttpError
+
+    scraper = FakeScraper(AppConfig())
+    monkeypatch.setattr(scraper.session, "get", fake_get(
+        FakeResponse(429), FakeResponse(429, headers={"Retry-After": "30"}), FakeResponse(200)))
+
+    assert scraper.fetch("https://site.fr/x").status_code == 200
+    step = scraper.throttle_step
+    # 1er essai sans pause ; 429 -> attente rate_limit_wait ; 2e 429 -> Retry-After (30 s)
+    assert no_sleep == [scraper.rate_limit_wait, step, 30.0, 2 * step]
+    assert scraper.throttle == 2 * step
+
+    # Au bout de MAX_TRIES échecs, l'erreur remonte
+    monkeypatch.setattr(scraper.session, "get", lambda url, timeout, stream: FakeResponse(429))
+    with pytest.raises(TemporaryHttpError):
+        scraper.fetch("https://site.fr/x")
+
+
+def test_la_pause_redescend_vite_apres_des_succes(monkeypatch, no_sleep):
+    scraper = FakeScraper(AppConfig())
+    scraper.throttle = 8.0
+    monkeypatch.setattr(scraper.session, "get", lambda url, timeout, stream: FakeResponse())
+    for _ in range(scraper.throttle_recovery * 3):
+        scraper.fetch("https://site.fr/x")
+    assert scraper.throttle == 1.0  # 8 -> 4 -> 2 -> 1
+    for _ in range(scraper.throttle_recovery * 2):
+        scraper.fetch("https://site.fr/x")
+    assert scraper.throttle == 0.0  # 1 -> 0.5 -> 0
+
+
+def test_telechargement_trop_long_coupe_puis_reessaye(monkeypatch, no_sleep):
+    """Une réponse au compte-gouttes est abandonnée après MAX_DOWNLOAD_TIME, puis réessayée."""
+    import jobfinder.scrapers.base as base
+
+    clock = iter([0, 10, 70, 1000, 1001])  # le 2e paquet arrive après 70 s
+    monkeypatch.setattr(base.time, "monotonic", lambda: next(clock))
+    scraper = FakeScraper(AppConfig())
+    monkeypatch.setattr(scraper.session, "get", fake_get(
+        FakeResponse(chunks=[b"a", b"b", b"c"]), FakeResponse(chunks=[b"ok"])))
+    assert scraper.fetch("https://site.fr/x")._content == b"ok"
+    assert len(no_sleep) == 1  # une seule attente avant la nouvelle tentative
+
+
+def test_les_offres_deja_en_base_ne_sont_pas_relues():
+    scraper = FakeScraper(AppConfig())
+    scraper.known_links = {"https://site.fr/offre/1/", "https://site.fr/offre/2?ref=abc"}
+    jobs = [RawJob("a", "c", "https://site.fr/offre/1"), RawJob("b", "c", "https://site.fr/offre/2?ref=xyz"),
+            RawJob("c", "c", "https://site.fr/offre/3")]
+    read = []
+    result = scraper.fetch_details(jobs, lambda i, n: None, lambda job: read.append(job.link) or "texte")
+    assert read == ["https://site.fr/offre/3"]
+    assert [j.link for j in result] == ["https://site.fr/offre/3"]
+
+
+def test_cle_linkedin_ignore_les_parametres_de_suivi():
+    from jobfinder.scrapers.linkedin import Linkedin
+    scraper = Linkedin(AppConfig())
+    old = "https://fr.linkedin.com/jobs/view/data-scientist-at-acme-4503183742?position=2&pageNum=8&refId=Z"
+    new = "https://fr.linkedin.com/jobs/view/data-scientist-at-acme-4503183742"
+    assert scraper.link_key(old) == scraper.link_key(new) == "linkedin:4503183742"

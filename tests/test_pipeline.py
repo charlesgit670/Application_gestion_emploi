@@ -17,7 +17,7 @@ def fake_scraper(df: pd.DataFrame, fail: bool = False):
     """Fabrique une classe qui se comporte comme un scraper et renvoie `df`."""
     class Fake:
         def __init__(self, config):
-            pass
+            self.known_links = set()
 
         def run(self, progress):
             if fail:

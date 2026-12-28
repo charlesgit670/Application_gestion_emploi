@@ -2,15 +2,22 @@
 
 Particularité conservée : le filtre d'ancienneté n'est PAS appliqué, les offres
 publiques restant souvent ouvertes longtemps après leur date de mise en ligne.
+
+Le site répond lentement (~5 s par page) et trie par pertinence, sans tri par date
+possible : toutes les pages de résultats doivent être lues. Elles sont donc téléchargées
+en parallèle (PARALLEL_PAGES à la fois).
 """
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from jobfinder.scrapers.base import BaseScraper, ProgressCallback, RawJob, unique_by_link
 from jobfinder.scrapers.dates import parse_french_date
 from jobfinder.scrapers.keywords import build_keyword_urls
 
 logger = logging.getLogger(__name__)
+
+PARALLEL_PAGES = 4  # requêtes simultanées : assez pour gagner du temps, sans surcharger le site
 
 
 class ServicePublic(BaseScraper):
@@ -43,14 +50,26 @@ class ServicePublic(BaseScraper):
         numbers = [int(a.get_text(strip=True)) for a in page_links if a.get_text(strip=True).isdigit()]
         last_page = max(numbers, default=1)
 
+        with ThreadPoolExecutor(max_workers=PARALLEL_PAGES) as pool:
+            other_pages = list(pool.map(self._fetch_page, [f"{url}page/{n}" for n in range(2, last_page + 1)]))
+
         jobs = []
-        for page in range(1, last_page + 1):
-            soup = first_page if page == 1 else self.fetch_soup(f"{url}page/{page}")
+        for soup in [first_page, *other_pages]:
+            if soup is None:
+                continue
             for item in soup.select("li.fr-col-12.item"):
                 job = self._read_card(item)
                 if job:
                     jobs.append(job)
         return jobs
+
+    def _fetch_page(self, url: str):
+        """Une page de résultats, ou None si elle est illisible (les autres pages sont gardées)."""
+        try:
+            return self.fetch_soup(url)
+        except Exception as exc:
+            logger.warning("Service Public : page de résultats ignorée (%s) : %s", exc, url)
+            return None
 
     @staticmethod
     def _read_card(item) -> RawJob | None:

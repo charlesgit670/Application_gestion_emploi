@@ -4,6 +4,7 @@ En ligne de commande, depuis le dossier src/ :
     python -m jobfinder.scrapers ft                         # France Travail, réglages de config.json
     python -m jobfinder.scrapers ft --max-details 3         # ne lit que 3 fiches détaillées
     python -m jobfinder.scrapers ft --keywords "data scientist" --days 3
+    python -m jobfinder.scrapers sp --skip-known            # comme l'appli : ignore les offres déjà en base
     python -m jobfinder.scrapers --list                     # plateformes disponibles
 
 Depuis PyCharm (points d'arrêt) : lancer debug_scraper.py à la racine du projet.
@@ -34,13 +35,15 @@ logger = logging.getLogger("jobfinder.debug")
 
 
 def debug_scraper(key: str, keywords: list[str] | None = None, days: int | None = None,
-                  max_details: int | None = None, save_html: bool = True) -> pd.DataFrame:
+                  max_details: int | None = None, save_html: bool = True,
+                  skip_known: bool = False) -> pd.DataFrame:
     """Exécute le scraper `key` avec la configuration de config.json, éventuellement modifiée.
 
     keywords    : remplace les mots-clés de la configuration
     days        : remplace l'ancienneté maximale des offres
     max_details : nombre maximum de fiches détaillées lues (essais rapides)
     save_html   : sauvegarde chaque page téléchargée dans data/debug/
+    skip_known  : ne relit pas la fiche des offres déjà en base (comme le pipeline de l'appli)
     """
     config = load_config()
     if keywords:
@@ -50,6 +53,9 @@ def debug_scraper(key: str, keywords: list[str] | None = None, days: int | None 
 
     scraper = SCRAPERS[key](config)
     scraper.max_details = max_details
+    if skip_known:
+        from jobfinder.storage import JobStore
+        _, scraper.known_links = JobStore().known_keys()
     output_dir = DATA_DIR / "debug" / f"{key}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
     output_dir.mkdir(parents=True, exist_ok=True)
     if save_html:
@@ -92,6 +98,8 @@ def main() -> None:
     parser.add_argument("--days", type=int, help="ancienneté maximale des offres (jours)")
     parser.add_argument("--max-details", type=int, help="nombre maximum de fiches détaillées lues")
     parser.add_argument("--no-html", action="store_true", help="ne pas sauvegarder les pages HTML")
+    parser.add_argument("--skip-known", action="store_true",
+                        help="ignorer les offres déjà en base (comme l'appli)")
     parser.add_argument("--list", action="store_true", help="afficher les plateformes disponibles")
     args = parser.parse_args()
 
@@ -101,7 +109,8 @@ def main() -> None:
         return
 
     setup_logging(logging.DEBUG)
-    debug_scraper(args.platform, args.keywords, args.days, args.max_details, save_html=not args.no_html)
+    debug_scraper(args.platform, args.keywords, args.days, args.max_details,
+                  save_html=not args.no_html, skip_known=args.skip_known)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,9 @@ class Apec(BaseScraper):
             encoding="utf-8",
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
-        process.stdin.write(self.config.model_dump_json())
+        # Configuration + liens déjà en base (le worker ne relit pas leur fiche détaillée)
+        message = {**self.config.model_dump(mode="json"), "known_links": sorted(self.known_links)}
+        process.stdin.write(json.dumps(message))
         process.stdin.close()
 
         raw_jobs = []

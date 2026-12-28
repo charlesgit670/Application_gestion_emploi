@@ -1,6 +1,7 @@
 """Pipeline complet d'une mise à jour des offres.
 
-    1. Scraping des plateformes cochées (en parallèle si use_multithreading)
+    1. Scraping des plateformes cochées (en parallèle si use_multithreading) ;
+       la fiche détaillée des offres déjà en base n'est pas relue
     2. Ne garder que les offres absentes de la base (hash ou lien inconnus)
     3. Filtre de langue          -> offres enregistrées avec score 0
     4. Pré-filtre par mots       -> offres enregistrées avec score 0 (règle R3)
@@ -84,8 +85,12 @@ class PipelineReport:
 # Étapes
 # ---------------------------------------------------------------------------
 async def scrape_all(config: AppConfig, progress: PipelineProgress, report: PipelineReport,
-                     scrapers: dict = SCRAPERS) -> pd.DataFrame:
-    """Étape 1 : lance les scrapers (chacun dans un thread) et concatène leurs offres."""
+                     scrapers: dict = SCRAPERS, known_links: set[str] | None = None) -> pd.DataFrame:
+    """Étape 1 : lance les scrapers (chacun dans un thread) et concatène leurs offres.
+
+    known_links : liens déjà en base ; les scrapers ne relisent pas la fiche de ces offres
+    (c'est la lecture des fiches, une requête par offre, qui prend l'essentiel du temps).
+    """
 
     def run_one(key: str) -> pd.DataFrame:
         label = PLATFORM_LABELS.get(key, key)
@@ -96,7 +101,9 @@ async def scrape_all(config: AppConfig, progress: PipelineProgress, report: Pipe
             task.current, task.total = current, total
 
         try:
-            df = scrapers[key](config).run(on_progress)
+            scraper = scrapers[key](config)
+            scraper.known_links = known_links or set()
+            df = scraper.run(on_progress)
             task.state, task.detail = "terminé", f"{len(df)} offre(s)"
             report.scraped[key] = len(df)
             return df
@@ -204,7 +211,8 @@ async def run_pipeline(config: AppConfig, store: JobStore, progress: PipelinePro
     try:
         store.backup()
         progress.say("Scraping : " + ", ".join(PLATFORM_LABELS.get(k, k) for k in config.active_platforms()))
-        scraped = await scrape_all(config, progress, report, scrapers)
+        _, known_links = store.known_keys()
+        scraped = await scrape_all(config, progress, report, scrapers, known_links)
 
         new = keep_new_offers(scraped, store)
         report.new = len(new)

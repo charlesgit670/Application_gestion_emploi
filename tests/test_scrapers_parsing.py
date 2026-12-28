@@ -70,8 +70,12 @@ def test_urls_de_recherche():
          "https://candidat.francetravail.fr/offres/recherche?lieux=92050&motsCles=ml&rayon=20"]
     assert ServicePublic(config).search_urls() == \
         ["https://choisirleservicepublic.gouv.fr/nos-offres/filtres/mot-cles/data%20scientist%20ml/localisation/283/"]
+    period = config.filter_day_scrap * 86400
     assert Linkedin(config).search_urls() == \
-        ["https://www.linkedin.com/jobs/search?keywords=%22data+scientist%22+OR+%22ml%22&location=Nanterre"]
+        [f"https://www.linkedin.com/jobs/search?keywords=%22data+scientist%22+OR+%22ml%22&location=Nanterre&f_TPR=r{period}"]
+    # Un filtre de date déjà présent dans l'URL est remplacé par l'ancienneté de la config
+    config.url["linkedin"] += "&f_TPR=r2592000&position=1"
+    assert f"f_TPR=r{period}&position=1" in Linkedin(config).search_urls()[0]
 
 
 # ------------------------------------------------------------------ APEC

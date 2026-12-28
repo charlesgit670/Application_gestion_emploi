@@ -7,7 +7,8 @@ Pourquoi un processus séparé ?
     à part l'isole complètement et permet de scraper APEC en parallèle des autres sites.
 
 Protocole d'échange avec le processus parent :
-    entrée  (stdin)  : la configuration, en JSON
+    entrée  (stdin)  : la configuration, en JSON, avec en plus (facultatif) "known_links" :
+                       liens des offres déjà en base, dont la fiche n'est pas relue
     sortie  (stdout) : une ligne JSON par message
         {"progress": [3, 40]}     avancement
         {"jobs": [{...}, ...]}    résultat final
@@ -233,6 +234,12 @@ def main() -> None:
             geo = fetch_geo(page, filters)
             offers = search_offers(page, filters, terms, config["filter_day_scrap"], geo)
             logger.info("APEC : %d offre(s) trouvée(s), lecture des descriptions...", len(offers))
+            known = set(config.get("known_links") or [])
+            new_offers = [offer for offer in offers if offer["link"] not in known]
+            if len(new_offers) < len(offers):
+                logger.info("APEC : %d offre(s) déjà en base ignorée(s), %d nouvelle(s) à lire",
+                            len(offers) - len(new_offers), len(new_offers))
+            offers = new_offers
             send({"jobs": read_all_details(page, offers)})
         finally:
             browser.close()
